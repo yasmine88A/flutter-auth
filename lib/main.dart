@@ -1,7 +1,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-
+import 'Screens/ai_chat.page.dart';
 import 'Screens/home.page.dart';
 import 'Screens/login.page.dart';
 import 'Screens/register.page.dart';
@@ -29,6 +29,7 @@ class MyApp extends StatelessWidget {
         '/login': (context) => LoginPage(),
         '/register': (context) => Registerpage(),
         '/home': (context) => HomePage(),
+        '/ai-chat': (context) => const AIChatPage(),
       },
     );
   }
