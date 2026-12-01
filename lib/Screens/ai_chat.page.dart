@@ -1,5 +1,5 @@
-
 import 'dart:convert';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
@@ -14,16 +14,102 @@ class _AIChatPageState extends State<AIChatPage> {
   final TextEditingController _questionController =
       TextEditingController();
 
-  final List<Map<String, String>> _messages = [];
+  // Messages avec leurs sources documentaires
+  final List<Map<String, dynamic>> _messages = [];
 
   bool _isLoading = false;
+  bool _isUploading = false;
 
+  // Documents sélectionnés : identifiant -> nom du fichier.
+  final Map<String, String> _selectedDocuments = {};
+  static const int _maxFileSize = 5 * 1024 * 1024;
   final String apiUrl = 'http://127.0.0.1:8000/chat';
+  final String uploadUrl = 'http://127.0.0.1:8000/upload';
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  Future<void> uploadDocument() async {
+    if (_isLoading || _isUploading) return;
+    setState(() => _isUploading = true);
+
+    try {
+      // API file_picker 13.x, compatible Web et Android.
+      final file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['pdf', 'txt'],
+      );
+
+      if (!mounted || file == null) return;
+
+      final size = await file.length();
+      if (!mounted) return;
+      if (size != null && size > _maxFileSize) {
+        _showMessage('Fichier trop volumineux (5 Mo maximum).');
+        return;
+      }
+
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      if (bytes.isEmpty || bytes.length > _maxFileSize) {
+        _showMessage('Le fichier doit contenir entre 1 octet et 5 Mo.');
+        return;
+      }
+
+      final request = http.MultipartRequest('POST', Uri.parse(uploadUrl));
+      request.files.add(http.MultipartFile.fromBytes(
+        'file',
+        bytes,
+        filename: file.name,
+      ));
+
+      final response = await request.send()
+          .then((streamed) => http.Response.fromStream(streamed))
+          .timeout(const Duration(seconds: 300));
+
+      if (!mounted) return;
+
+      if (response.statusCode != 200) {
+        String detail = 'Erreur importation : ${response.statusCode}';
+        try {
+          final data = jsonDecode(utf8.decode(response.bodyBytes));
+          if (data is Map && data['detail'] is String) {
+            detail = data['detail'] as String;
+          }
+        } catch (_) {
+          // Conserver le message HTTP si le corps n'est pas du JSON.
+        }
+        _showMessage(detail);
+        return;
+      }
+
+      final data = jsonDecode(utf8.decode(response.bodyBytes));
+      final id = data['document_id'];
+      if (id is! String || id.isEmpty) {
+        throw const FormatException('document_id manquant');
+      }
+
+      setState(() {
+        _selectedDocuments[id] = file.name;
+      });
+      _showMessage('Document indexé : ${file.name}');
+    } catch (e) {
+      if (!mounted) return;
+      _showMessage('Impossible d’importer le document.');
+      debugPrint('Upload error: $e');
+    } finally {
+      if (mounted) setState(() => _isUploading = false);
+    }
+  }
 
   Future<void> sendQuestion() async {
     final question = _questionController.text.trim();
 
-    if (question.isEmpty || _isLoading) return;
+    if (question.isEmpty || _isLoading || _isUploading) return;
 
     setState(() {
       _messages.add({
@@ -43,6 +129,7 @@ class _AIChatPageState extends State<AIChatPage> {
         },
         body: jsonEncode({
           'question': question,
+          'document_ids': _selectedDocuments.keys.toList(),
         }),
       ).timeout(const Duration(seconds: 150));
 
@@ -53,17 +140,24 @@ class _AIChatPageState extends State<AIChatPage> {
           utf8.decode(response.bodyBytes),
         );
 
+        // Récupérer les sources retournées par FastAPI
+        final sources = (data['sources'] as List? ?? [])
+            .map((source) => source.toString())
+            .toList();
+
         setState(() {
           _messages.add({
             'role': 'assistant',
             'content': data['answer'].toString(),
+            'sources': sources,
           });
         });
       } else {
         setState(() {
           _messages.add({
             'role': 'error',
-            'content': 'Erreur serveur : ${response.statusCode}',
+            'content':
+                'Erreur serveur : ${response.statusCode}',
           });
         });
       }
@@ -73,7 +167,8 @@ class _AIChatPageState extends State<AIChatPage> {
       setState(() {
         _messages.add({
           'role': 'error',
-          'content': 'Impossible de communiquer avec FastAPI.',
+          'content':
+              'Impossible de communiquer avec FastAPI.',
         });
       });
 
@@ -111,11 +206,38 @@ class _AIChatPageState extends State<AIChatPage> {
       body: SafeArea(
         child: Column(
           children: [
+            if (_selectedDocuments.isNotEmpty)
+              SizedBox(
+                height: 60,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  children: [
+                    for (final entry in _selectedDocuments.entries)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: Center(
+                          child: InputChip(
+                            avatar: const Icon(Icons.description,
+                                color: Colors.purple, size: 18),
+                            label: Text(entry.value),
+                            onDeleted: _isLoading || _isUploading
+                                ? null
+                                : () => setState(() {
+                                    _selectedDocuments.remove(entry.key);
+                                  }),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             Expanded(
               child: _messages.isEmpty
                   ? const Center(
                       child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisAlignment:
+                            MainAxisAlignment.center,
                         children: [
                           Icon(
                             Icons.smart_toy_outlined,
@@ -124,16 +246,21 @@ class _AIChatPageState extends State<AIChatPage> {
                           ),
                           SizedBox(height: 15),
                           Text(
-                            'Welcome to AI Chat!',
+                            'Welcome to EMSI AI Chat!',
                             style: TextStyle(
                               fontSize: 24,
                               fontWeight: FontWeight.bold,
                               color: Colors.purple,
                             ),
+                            textAlign: TextAlign.center,
                           ),
                           SizedBox(height: 10),
-                          Text('Ask me anything.'),
+                          Text(
+                            'Ask questions about your documents.',
+                            textAlign: TextAlign.center,
+                          ),
                           Text('Powered by Llama 3.2'),
+                          Text('RAG with ChromaDB'),
                         ],
                       ),
                     )
@@ -142,37 +269,121 @@ class _AIChatPageState extends State<AIChatPage> {
                       itemCount: _messages.length,
                       itemBuilder: (context, index) {
                         final message = _messages[index];
-                        final isUser = message['role'] == 'user';
-                        final isError = message['role'] == 'error';
+
+                        final isUser =
+                            message['role'] == 'user';
+
+                        final isError =
+                            message['role'] == 'error';
+
+                        // Sources associées à ce message
+                        final sources =
+                            message['sources']
+                                as List<String>? ??
+                            [];
 
                         return Align(
                           alignment: isUser
                               ? Alignment.centerRight
                               : Alignment.centerLeft,
                           child: Container(
-                            constraints: const BoxConstraints(
+                            constraints:
+                                const BoxConstraints(
                               maxWidth: 600,
                             ),
-                            margin: const EdgeInsets.symmetric(
+                            margin:
+                                const EdgeInsets.symmetric(
                               vertical: 6,
                             ),
-                            padding: const EdgeInsets.all(15),
+                            padding:
+                                const EdgeInsets.all(15),
                             decoration: BoxDecoration(
                               color: isUser
                                   ? Colors.purple
                                   : isError
                                       ? Colors.red.shade100
                                       : Colors.purple.shade50,
-                              borderRadius: BorderRadius.circular(15),
+                              borderRadius:
+                                  BorderRadius.circular(15),
                             ),
-                            child: Text(
-                              message['content'] ?? '',
-                              style: TextStyle(
-                                color: isUser
-                                    ? Colors.white
-                                    : Colors.black87,
-                                fontSize: 16,
-                              ),
+
+                            // Réponse et sources documentaires
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment:
+                                  CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  message['content']
+                                          ?.toString() ??
+                                      '',
+                                  style: TextStyle(
+                                    color: isUser
+                                        ? Colors.white
+                                        : Colors.black87,
+                                    fontSize: 16,
+                                  ),
+                                ),
+
+                                // Afficher uniquement les
+                                // sources disponibles
+                                if (sources.isNotEmpty) ...[
+                                  const SizedBox(height: 15),
+
+                                  const Divider(
+                                    color: Colors.purple,
+                                  ),
+
+                                  const Text(
+                                    'Sources consultées :',
+                                    style: TextStyle(
+                                      fontSize: 17,
+                                      fontWeight:
+                                          FontWeight.bold,
+                                      color: Colors.purple,
+                                    ),
+                                  ),
+
+                                  const SizedBox(height: 10),
+
+                                  for (final source in sources)
+                                    Padding(
+                                      padding:
+                                          const EdgeInsets.only(
+                                        bottom: 8,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize:
+                                            MainAxisSize.min,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          const Icon(
+                                            Icons.description,
+                                            size: 20,
+                                            color: Colors.purple,
+                                          ),
+
+                                          const SizedBox(
+                                            width: 8,
+                                          ),
+
+                                          Flexible(
+                                            child: Text(
+                                              source,
+                                              style:
+                                                  const TextStyle(
+                                                fontSize: 14,
+                                                color:
+                                                    Colors.black87,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                              ],
                             ),
                           ),
                         );
@@ -180,11 +391,31 @@ class _AIChatPageState extends State<AIChatPage> {
                     ),
             ),
 
+            if (_isUploading)
+              const Padding(
+                padding: EdgeInsets.all(12),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.purple,
+                      ),
+                    ),
+                    SizedBox(width: 10),
+                    Flexible(child: Text('Indexation du document...')),
+                  ],
+                ),
+              ),
             if (_isLoading)
               const Padding(
                 padding: EdgeInsets.all(15),
                 child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisAlignment:
+                      MainAxisAlignment.center,
                   children: [
                     SizedBox(
                       width: 20,
@@ -204,6 +435,14 @@ class _AIChatPageState extends State<AIChatPage> {
               padding: const EdgeInsets.all(15),
               child: Row(
                 children: [
+                  IconButton(
+                    tooltip: 'Importer un PDF ou TXT',
+                    onPressed: _isLoading || _isUploading
+                        ? null
+                        : uploadDocument,
+                    color: Colors.purple,
+                    icon: const Icon(Icons.attach_file),
+                  ),
                   Expanded(
                     child: TextField(
                       controller: _questionController,
@@ -211,14 +450,18 @@ class _AIChatPageState extends State<AIChatPage> {
                       decoration: InputDecoration(
                         hintText: 'Type your question...',
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(15),
+                          borderRadius:
+                              BorderRadius.circular(15),
                         ),
                       ),
                     ),
                   ),
+
                   const SizedBox(width: 10),
+
                   IconButton(
-                    onPressed: _isLoading ? null : sendQuestion,
+                    onPressed:
+                        _isLoading || _isUploading ? null : sendQuestion,
                     style: IconButton.styleFrom(
                       backgroundColor: Colors.purple,
                       foregroundColor: Colors.white,

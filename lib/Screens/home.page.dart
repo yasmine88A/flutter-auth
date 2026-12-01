@@ -1,8 +1,34 @@
 
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 class HomePage extends StatelessWidget {
   const HomePage({super.key});
+
+  // Déconnexion avec Supabase
+  Future<void> logout(BuildContext context) async {
+    try {
+      await Supabase.instance.client.auth.signOut();
+
+      if (!context.mounted) return;
+
+      Navigator.pushNamedAndRemoveUntil(
+        context,
+        '/login',
+        (route) => false,
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Logout failed. Please try again.'),
+        ),
+      );
+
+      debugPrint('Logout error: $e');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -95,7 +121,7 @@ class HomePage extends StatelessWidget {
               color: Colors.purple,
             ),
 
-            // Nouveau : Chatbot Ollama
+            // Chatbot RAG
             ListTile(
               leading: const Icon(
                 Icons.smart_toy,
@@ -145,14 +171,16 @@ class HomePage extends StatelessWidget {
               color: Colors.purple,
             ),
 
+            // Déconnexion Supabase
             ListTile(
               leading: const Icon(
                 Icons.logout,
                 color: Color.fromARGB(255, 39, 139, 176),
               ),
               title: const Text("Logout"),
-              onTap: () {
+              onTap: () async {
                 Navigator.pop(context);
+                await logout(context);
               },
             ),
 
