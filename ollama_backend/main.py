@@ -1,13 +1,14 @@
-
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from pathlib import Path
 import httpx
+import re
+import pymupdf
 
 # Importer les fonctions d'indexation
-from index_documents import collection, embedding, index_document
+from index_documents import collection, embedding, index_document, index_visual_pages
 
 app = FastAPI()
 
@@ -81,38 +82,59 @@ async def chat(request: ChatRequest):
             embedding, question
         )
 
-        # 3. Rechercher les trois passages pertinents
-        results = await run_in_threadpool(
-            collection.query,
-            query_embeddings=[question_embedding],
-            n_results=min(3, count),
-            where=filters,
-            include=["documents", "metadatas"]
-        )
+        # 3. Recherche generale + recherche visuelle ciblee si necessaire
+        visual_question = any(word in question.casefold() for word in (
+            "infograph", "schéma", "schema", "tableau", "image",
+            "graphique", "diagramme", "visuel", "figure", "illustration",
+            "chart", "diagram", "picture", "table"
+        ))
 
-        documents = results["documents"][0]
-        metadatas = results["metadatas"][0]
+        passages = {}
 
-        if not documents:
-            return {
-                "answer": NO_ANSWER,
-                "sources": []
-            }
-
-        # 4. Regrouper les passages retrouvés
-        context = "\n\n".join(documents)
-
-        # 5. Construire les sources documentaires
-        sources = []
-
-        for metadata in metadatas:
-            source = (
-                f"{metadata['source']} - "
-                f"page {metadata['page']}"
+        async def add_passages(where, limit, available):
+            if not available:
+                return
+            result = await run_in_threadpool(
+                collection.query,
+                query_embeddings=[question_embedding],
+                n_results=min(limit, available),
+                where=where,
+                include=["documents", "metadatas"]
             )
+            for record_id, text, metadata in zip(
+                result["ids"][0], result["documents"][0],
+                result["metadatas"][0]
+            ):
+                passages.setdefault(record_id, (text, metadata))
 
+        if visual_question:
+            visual_filters = {"$and": [filters, {"kind": "visual"}]}
+            visual_records = await run_in_threadpool(
+                collection.get, where=visual_filters, include=[]
+            )
+            # Reserver des places aux descriptions issues de Qwen3-VL.
+            await add_passages(visual_filters, 2, len(visual_records["ids"]))
+
+        # Conserver la recherche generale, compatible avec les anciens documents.
+        await add_passages(filters, 3, count)
+
+        if not passages:
+            return {"answer": NO_ANSWER, "sources": []}
+
+        # 4 et 5. Contexte etiquete et sources effectivement consultees
+        context_parts = []
+        sources = []
+        for text, metadata in passages.values():
+            visual = metadata.get("kind") == "visual"
+            source = f"{metadata['source']} - page {metadata['page']}"
+            if visual:
+                source += " (analyse visuelle)"
+            context_parts.append(f"[{source}]\n{text}")
             if source not in sources:
                 sources.append(source)
+
+        context = "\n\n".join(context_parts)
+        print("Sources RAG :", sources, flush=True)
 
         # 6. Préparer le prompt enrichi
         prompt = f"""
@@ -121,6 +143,12 @@ Tu es un assistant documentaire EMSI.
 Réponds uniquement à partir du contexte documentaire.
 
 - Combine les informations pertinentes des documents.
+- Pour une question sur un visuel, examine en priorité les passages
+  portant la mention « analyse visuelle », puis confronte-les au texte.
+- Réponds à chaque élément demandé séparément. Associe chaque chiffre
+  à son libellé exact ; ne substitue pas une autre statistique.
+- Conserve les unités et les qualificatifs (par exemple « plus de »)
+  lorsqu'ils sont établis. Signale les contradictions non résolues.
 - Ne fais aucune supposition.
 - Si une partie de la question reste sans réponse,
   indique précisément quelle information manque.
@@ -149,7 +177,8 @@ Question :
             ],
             "stream": False,
             "options": {
-                "temperature": 0
+                "temperature": 0,
+                "num_ctx": 8192
             }
         }
 
@@ -194,9 +223,34 @@ Question :
         )
 
 
-# Nouvel endpoint : importation PDF et TXT
+def parse_visual_pages(value):
+    """Pages choisies par l'utilisateur, sans numéros imposés par le code."""
+    value = value.strip()
+    if not value:
+        return []
+    if not re.fullmatch(r"[1-9][0-9]*(?:\s*,\s*[1-9][0-9]*)*", value):
+        raise HTTPException(400, "Indiquez les pages séparées par des virgules (ex. 1,3).")
+    try:
+        pages = list(dict.fromkeys(int(part.strip()) for part in value.split(",")))
+    except ValueError:
+        raise HTTPException(400, "Numéro de page invalide.")
+    if len(pages) > 2:
+        raise HTTPException(400, "Deux pages visuelles maximum par importation.")
+    return pages
+
+
+def validate_visual_pages(content, pages):
+    with pymupdf.open(stream=content, filetype="pdf") as pdf:
+        if any(n > len(pdf) for n in pages):
+            raise HTTPException(400, f"Les pages doivent être comprises entre 1 et {len(pdf)}.")
+
+
+# Importation PDF et TXT, avec analyse visuelle facultative
 @app.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(
+    file: UploadFile = File(...),
+    visual_pages: str = Form(""),
+):
 
     try:
         filename = Path(file.filename or "").name
@@ -208,14 +262,25 @@ async def upload_document(file: UploadFile = File(...)):
                 detail="Formats autorisés : PDF et TXT."
             )
 
-        # Lire le fichier avec une limite de 5 Mo
-        content = await file.read(5 * 1024 * 1024 + 1)
+        # Lire le fichier avec une limite de 40 Mo
+        content = await file.read(40 * 1024 * 1024 + 1)
 
-        if len(content) > 5 * 1024 * 1024:
+        if len(content) > 40 * 1024 * 1024:
             raise HTTPException(
                 status_code=413,
-                detail="Fichier trop volumineux (5 Mo maximum)."
+                detail="Fichier trop volumineux (40 Mo maximum)."
             )
+
+        pages = parse_visual_pages(visual_pages)
+        if pages:
+            if Path(filename).suffix.lower() != ".pdf":
+                raise HTTPException(400, "L'analyse visuelle nécessite un PDF.")
+            try:
+                await run_in_threadpool(validate_visual_pages, content, pages)
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(400, "PDF invalide ou illisible.")
 
         # Indexer le document dans ChromaDB
         document_id, count = await run_in_threadpool(
@@ -225,18 +290,31 @@ async def upload_document(file: UploadFile = File(...)):
             "upload"
         )
 
-        if count == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Aucun texte extractible."
-            )
+        visual_count = 0
+        if pages:
+            try:
+                visual_id, visual_count = await run_in_threadpool(
+                    index_visual_pages, filename, content, "upload",
+                    page_numbers=pages,
+                )
+                if visual_id != document_id or visual_count != len(pages):
+                    raise ValueError("Indexation visuelle incomplète.")
+            except Exception as exc:
+                print(f"Erreur visuelle : {exc}", flush=True)
+                raise HTTPException(
+                    502, "Analyse visuelle incomplète. Réessayez les pages choisies ; les descriptions déjà enregistrées seront réutilisées."
+                )
+
+        if count == 0 and visual_count == 0:
+            raise HTTPException(400, "Aucun contenu extractible.")
 
         # Retourner les informations du document
         return {
             "message": "Document indexé avec succès.",
             "filename": filename,
             "document_id": document_id,
-            "chunks": count
+            "chunks": count,
+            "visual_pages": visual_count
         }
 
     except HTTPException:

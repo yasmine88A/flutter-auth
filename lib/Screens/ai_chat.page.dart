@@ -22,7 +22,7 @@ class _AIChatPageState extends State<AIChatPage> {
 
   // Documents sélectionnés : identifiant -> nom du fichier.
   final Map<String, String> _selectedDocuments = {};
-  static const int _maxFileSize = 5 * 1024 * 1024;
+  static const int _maxFileSize = 40 * 1024 * 1024;
   final String apiUrl = 'http://127.0.0.1:8000/chat';
   final String uploadUrl = 'http://127.0.0.1:8000/upload';
 
@@ -30,6 +30,45 @@ class _AIChatPageState extends State<AIChatPage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
+    );
+  }
+
+  // Choisir les pages PDF à analyser visuellement (facultatif).
+  Future<String?> _chooseVisualPages() async {
+    var pages = '';
+    return showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Analyse du PDF'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Pour analyser les images ou les schémas, indiquez une ou deux pages séparées par une virgule.'),
+            const SizedBox(height: 12),
+            TextField(
+              onChanged: (value) => pages = value,
+              decoration: const InputDecoration(
+                labelText: 'Pages à analyser',
+                hintText: 'Ex. 1,3',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Annuler'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, ''),
+            child: const Text('Texte seul'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, pages.trim()),
+            child: const Text('Importer'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -49,18 +88,31 @@ class _AIChatPageState extends State<AIChatPage> {
       final size = await file.length();
       if (!mounted) return;
       if (size != null && size > _maxFileSize) {
-        _showMessage('Fichier trop volumineux (5 Mo maximum).');
+        _showMessage('Fichier trop volumineux (40 Mo maximum).');
         return;
       }
 
       final bytes = await file.readAsBytes();
       if (!mounted) return;
       if (bytes.isEmpty || bytes.length > _maxFileSize) {
-        _showMessage('Le fichier doit contenir entre 1 octet et 5 Mo.');
+        _showMessage('Le fichier doit contenir entre 1 octet et 40 Mo.');
         return;
       }
 
+      String visualPages = '';
+      if (file.name.toLowerCase().endsWith('.pdf')) {
+        final choice = await _chooseVisualPages();
+        if (!mounted || choice == null) return;
+        visualPages = choice;
+        if (visualPages.isNotEmpty &&
+            !RegExp(r'^[1-9][0-9]*(\s*,\s*[1-9][0-9]*)?$').hasMatch(visualPages)) {
+          _showMessage('Indiquez une ou deux pages valides, par exemple 1,3.');
+          return;
+        }
+      }
+
       final request = http.MultipartRequest('POST', Uri.parse(uploadUrl));
+      request.fields['visual_pages'] = visualPages;
       request.files.add(http.MultipartFile.fromBytes(
         'file',
         bytes,
@@ -69,7 +121,9 @@ class _AIChatPageState extends State<AIChatPage> {
 
       final response = await request.send()
           .then((streamed) => http.Response.fromStream(streamed))
-          .timeout(const Duration(seconds: 300));
+           .timeout(visualPages.isEmpty
+              ? const Duration(seconds: 300)
+              : const Duration(minutes: 30));
 
       if (!mounted) return;
 
@@ -96,7 +150,10 @@ class _AIChatPageState extends State<AIChatPage> {
       setState(() {
         _selectedDocuments[id] = file.name;
       });
-      _showMessage('Document indexé : ${file.name}');
+      final visualCount = data['visual_pages'];
+      _showMessage(visualPages.isEmpty
+          ? 'Document indexé : ${file.name}'
+          : 'Document indexé : ${file.name} — $visualCount page(s) visuelle(s).');
     } catch (e) {
       if (!mounted) return;
       _showMessage('Impossible d’importer le document.');
@@ -406,7 +463,7 @@ class _AIChatPageState extends State<AIChatPage> {
                       ),
                     ),
                     SizedBox(width: 10),
-                    Flexible(child: Text('Indexation du document...')),
+                    Flexible(child: Text('Importation / analyse du document...')),
                   ],
                 ),
               ),

@@ -100,21 +100,7 @@ class HomePage extends StatelessWidget {
               },
             ),
 
-            const Divider(
-              height: 12,
-              color: Colors.purple,
-            ),
-
-            ListTile(
-              leading: const Icon(
-                Icons.chat,
-                color: Color.fromARGB(255, 39, 139, 176),
-              ),
-              title: const Text("Chat"),
-              onTap: () {
-                Navigator.pop(context);
-              },
-            ),
+            
 
             const Divider(
               height: 12,
